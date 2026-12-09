@@ -86,9 +86,25 @@ dcl_logged() {
       echo '$ close vmsrun_mark'; } > "$com"
     sftp_batch "cd $SFTPDIR" "put $com $tag.com"
 
-    have() { sftp_batch "cd $SFTPDIR" "get $tag.$1 $mark" 2>/dev/null; }
+    # have MARKER: 0 it is there, 1 it is not, 2 cannot tell. sftp ends 255 when it
+    # cannot connect, and 1 when the file is missing. Taking the first for the
+    # second would start a procedure that had begun a second time: on a LAN losing
+    # 3-5% of packets (2026-12-09) an sftp session does fail now and then.
+    have() {
+        local rc try
+        for try in 1 2 3; do
+            rc=0; sftp_batch "cd $SFTPDIR" "get $tag.$1 $mark" 2>/dev/null || rc=$?
+            [ "$rc" -eq 255 ] || break
+            sleep 5
+        done
+        case $rc in 0) return 0 ;; 255) return 2 ;; *) return 1 ;; esac
+    }
     ssh_said() {
-        tr -d '\r' < "$sshlog" | grep -avE '^ *Welcome to|post-quantum|^ *$' | head -"$1" || true
+        local said
+        said=$(tr -d '\r' < "$sshlog" | grep -avE '^ *Welcome to|post-quantum|^ *$' | head -"$1" || true)
+        # ssh's status tells "could not connect" (255) from "logged in, but the
+        # command did not run" (often 0), when ssh itself prints nothing.
+        echo "${said:-nothing} (ssh status $ssh_rc)"
     }
     # ssh itself in the background, so that $pid is ssh's and the kill below ends it.
     # (It was a { ssh; echo; } group: the kill ended the subshell and left ssh running,
@@ -99,18 +115,24 @@ dcl_logged() {
             "@${WORKDIR}${tag}.COM/OUTPUT=${WORKDIR}${tag}.LOG" </dev/null >"$sshlog" 2>&1 &
         pid=$!
     }
-    local pid waited=0 limit=${VMS_TIMEOUT:-600} starts=1 state=running ssh_gone=0
+    local pid waited=0 limit=${VMS_TIMEOUT:-600} starts=1 state=running ssh_gone=0 ssh_rc=- started
     trap 'kill "${pid:-}" 2>/dev/null || true' EXIT
     trap 'kill "${pid:-}" 2>/dev/null; exit 143' TERM INT HUP
     start_ssh
     while :; do
         sleep 2; waited=$((waited + 2))
         if [ "$ssh_gone" = 0 ] && ! kill -0 "$pid" 2>/dev/null; then
+            ssh_rc=0; wait "$pid" 2>/dev/null || ssh_rc=$?
             # Give a starting procedure a moment to write STARTED.
             have DONE && { state=done; break; }
             sleep 5; waited=$((waited + 5))
             have DONE && { state=done; break; }
-            if ! have STARTED; then
+            started=0; have STARTED || started=$?
+            if [ "$started" = 2 ]; then
+                # Not known whether it began: never start it again on a guess.
+                echo "vms.sh: could not reach $node by sftp to see whether $tag started;" \
+                     "treating it as started" >&2
+            elif [ "$started" = 1 ]; then
                 # Nothing ran, so starting it again cannot run anything twice. Wait
                 # first: IA64 sometimes refuses a session just after an sftp one.
                 if [ "$starts" -ge 3 ]; then state=notstarted; break; fi
@@ -133,7 +155,7 @@ dcl_logged() {
     case $state in
     notstarted)
         echo "vms.sh: no session started on $node after $starts tries; ssh said:" >&2
-        ssh_said 5 >&2
+        ssh_said 5 | sed 's/^/vms.sh:   /' >&2
         sftp_batch "cd $SFTPDIR" "-rm $tag.com" >/dev/null 2>&1 || true
         rm -f "$com" "$out" "$mark" "$sshlog"
         return 1 ;;
